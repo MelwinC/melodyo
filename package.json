@@ -1,6 +1,6 @@
 {
   "name": "melodyo",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "scripts": {
     "dev": "node --watch-path=server server/main.js",
     "build": "vite build client",
