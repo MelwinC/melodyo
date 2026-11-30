@@ -1,9 +1,15 @@
 name: CI
 
+# Vérifications à chaque push sur main et à chaque pull request.
+# Aucun déploiement ici : la mise en production se fait uniquement en publiant un tag de version (voir release.yml).
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -11,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # historique complet pour la recherche de secrets
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -19,33 +27,7 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
-
-  deploy:
-    name: Déploiement
-    needs: check
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    concurrency:
-      group: deploy-prod
-      cancel-in-progress: false
-    steps:
-      - name: Déploie le commit testé sur le serveur
-        env:
-          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-          HOST: ${{ secrets.DEPLOY_HOST }}
-        run: |
-          mkdir -p ~/.ssh
-          echo "$SSH_KEY" > ~/.ssh/id_ed25519
-          echo "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/id_ed25519
-          # La clé est restreinte côté serveur au script de déploiement : seul le SHA est transmis
-          ssh "ubuntu@$HOST" "${{ github.sha }}"
-
-      - name: Vérifie que le site et la base répondent
-        run: |
-          for i in $(seq 1 20); do
-            curl -fsS https://melodyo.melwinchenu.fr/healthz | grep -q '"ok":true' && exit 0
-            sleep 3
-          done
-          exit 1
+      - name: Audit de sécurité des dépendances (production)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Recherche de secrets dans l'historique git (gitleaks)
+        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest git /repo --redact --no-banner

@@ -1,2 +1,3 @@
+# Avant chaque commit : lint + détection de secrets sur les fichiers modifiés, puis tests.
 npx lint-staged
 npm test

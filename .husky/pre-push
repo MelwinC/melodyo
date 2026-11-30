@@ -1,0 +1,5 @@
+# Avant chaque push : lint complet, build de production et audit de sécurité des dépendances.
+# (les tests tournent déjà au pre-commit ; tout est revérifié par la CI)
+npm run lint
+npm run build
+npm run audit

@@ -1,0 +1,91 @@
+name: Release
+
+# Mise en production : uniquement quand un tag de version est publié.
+#   npm version patch|minor|major && git push --follow-tags
+# Étapes : vérifications complètes (ci.yml) -> image Docker versionnée -> scan de vulnérabilités ->
+#          envoi de l'image au NAS via Tailscale (accès éphémère, restreint au script de déploiement) ->
+#          vérification publique -> release GitHub.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Image, déploiement, release
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # création de la release GitHub
+    env:
+      PUBLIC_URL: https://melodyo.nay.sh
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Le tag correspond à la version de package.json
+        id: version
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG=$(node -p "require('./package.json').version")
+          [ "$TAG" = "$PKG" ] || { echo "::error::Tag v$TAG différent de package.json ($PKG)"; exit 1; }
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Construit l'image melodyo:${{ steps.version.outputs.version }}
+        run: |
+          docker build --pull \
+            --label org.opencontainers.image.version=${{ steps.version.outputs.version }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
+            -t melodyo:${{ steps.version.outputs.version }} .
+
+      - name: Scan de vulnérabilités de l'image (bloque sur les failles critiques corrigeables)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest \
+            image --quiet --ignore-unfixed --severity HIGH,CRITICAL --exit-code 0 melodyo:${{ steps.version.outputs.version }}
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest \
+            image --quiet --ignore-unfixed --severity CRITICAL --exit-code 1 melodyo:${{ steps.version.outputs.version }}
+
+      - name: Rejoint le réseau Tailscale (nœud éphémère tag:ci)
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Envoie l'image au NAS et la déploie
+        # Le récepteur du NAS n'écoute que sur son adresse Tailscale et n'accepte qu'un envoi signé (HMAC + horodatage) :
+        # il ne peut que charger l'image melodyo:X.Y.Z et lancer le script de déploiement (retour arrière automatique).
+        env:
+          DEPLOY_URL: ${{ secrets.DEPLOY_URL }}
+          DEPLOY_HMAC: ${{ secrets.DEPLOY_HMAC_SECRET }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          docker save "melodyo:$V" | gzip -1 > image.tgz
+          TS=$(date +%s)
+          SHA=$(sha256sum image.tgz | cut -d' ' -f1)
+          SIG=$(printf '%s\n%s\n%s' "$V" "$TS" "$SHA" | openssl dgst -sha256 -hmac "$DEPLOY_HMAC" -r | cut -d' ' -f1)
+          curl -sS --fail-with-body --max-time 900 -X POST "$DEPLOY_URL" \
+            -H "X-Melodyo-Version: $V" -H "X-Timestamp: $TS" -H "X-Signature: $SIG" \
+            -H "Content-Type: application/octet-stream" --data-binary @image.tgz
+
+      - name: Vérifie le site public
+        run: |
+          for i in $(seq 1 20); do
+            curl -fsS "$PUBLIC_URL/healthz" | grep -q '"ok":true' && exit 0
+            sleep 3
+          done
+          echo "::error::$PUBLIC_URL/healthz ne répond pas"; exit 1
+
+      - name: Publie la release GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "Melodyo $GITHUB_REF_NAME"

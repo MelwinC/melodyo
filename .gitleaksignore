@@ -1,0 +1,2 @@
+# Faux positif : Sec-WebSocket-Key de test (nonce aléatoire du protocole WebSocket, pas un secret)
+4f390e49829e88081353ae60282f98880e2cac07:server/ws.test.js:generic-api-key:90
